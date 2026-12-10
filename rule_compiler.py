@@ -66,7 +66,7 @@ EVENT_TYPE_WORDS = {
 }
 
 OUTGOING_4_RE = re.compile(
-    r"\((?:a\s+)?transfers?,\s*mfs\s+cash-?outs?,\s*card\s+payments?\s+or\s+bill\s+payments?\)",
+    r"\((?:a\s+)?transfers?,\s*mfs\s+cash-?outs?,\s*card\s+payments?,?\s+or\s+bill\s+payments?\)",
     re.IGNORECASE,
 )
 
@@ -219,7 +219,8 @@ def _split_top_level(text: str, sep_kind: str) -> List[str]:
 
     for m in pattern.finditer(text):
         tok = m.group(0).strip().lower()
-        after = text[m.end():].lstrip().lower()
+        after_raw = text[m.end():].lstrip()
+        after = after_raw.lower()
         before = text[:m.start()].rstrip().lower()
 
         if tok == "both":
@@ -237,6 +238,17 @@ def _split_top_level(text: str, sep_kind: str) -> List[str]:
             or before.endswith("missing")
         ):
             continue
+
+        # Don't split inside value lists like "one of: __STR_0__ or __STR_1__"
+        if re.match(r"^(?:__STR_\d+__|-?\d+)(?:\s*(?:,|$))", after_raw):
+            seg_low = text[last_idx:m.start()].lower()
+            if "one of" in seg_low or "none of" in seg_low or "ignoring case" in seg_low:
+                continue
+
+        # Don't split "transfers or logins" / "transfers and logins" inside feature descriptions
+        if before.endswith("transfer") or before.endswith("transfers"):
+            if after.startswith("login") or after.startswith("mfs"):
+                continue
 
         if "and" in tok and depth_both > 0 and sep_kind == "and":
             if depth_both == 1 and text.lstrip().lower().startswith("both "):
@@ -330,15 +342,40 @@ def _parse_value_list(text: str, literals: List[str]) -> List[Any]:
     return [_restore_literal(item, literals) for item in raw_items if item.strip()]
 
 
+def _infer_fact_from_value(val: Any, clause_low: str) -> str:
+    sample = val[0] if isinstance(val, list) and val else val
+    if sample in ("STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"):
+        return "event.customer.segment"
+    if sample in ("18-25", "26-35", "36-45", "46-59", "60+"):
+        return "event.customer.age_band"
+    if sample in ("NPSB", "BEFTN", "RTGS", "INTERNAL"):
+        return "event.rail"
+    if sample in ("ONLINE", "POS"):
+        return "event.entry_mode"
+    if sample in ("FRAUD", "LEGIT"):
+        return "event.verdict"
+    if sample in set(EVENT_TYPE_WORDS.values()):
+        return "event.type"
+    return "unknown.fact"
+
+
 def _match_fact_keyword(clause_low: str) -> str:
     c = OUTGOING_4_RE.sub("OUTGOING_4", clause_low)
+    inc = (
+        "also counts" in c
+        or "including this" in c
+        or "including the current" in c
+        or "current event also" in c
+    )
 
     if "available balance" in c or "could still spend" in c or "account balance" in c:
         return "account.balance"
     if "hour" in c and ("dhaka" in c or "clock" in c or "transaction hour" in c or "time of day" in c):
         return "txn.hour"
     if "home city" in c or "home district" in c or "home_geo" in c or "home location" in c or "usual city" in c or "usual district" in c:
-        if "customer's usual" in c or "customer usual" in c:
+        if "whether" in c or "same as" in c or "at their home" in c or "from their home" in c or "in their home" in c or "in the customer's home" in c:
+            return "txn.geo_is_home"
+        if "customer's usual" in c or "customer usual" in c or "customer's home" in c:
             return "event.customer.home_geo"
         return "txn.geo_is_home"
     if "percentage of" in c and ("monthly" in c or "average" in c):
@@ -389,12 +426,12 @@ def _match_fact_keyword(clause_low: str) -> str:
 
     if "card" in c and "OUTGOING_4" not in c:
         if "largest" in c or "max" in c:
-            if win == 120 and ("current" in c or "including this" in c or "also counts" in c):
+            if win == 120 and inc:
                 return "f.card_max_120m"
-            if win == 30:
+            if win == 30 and not inc:
                 return "f.card_max_30m"
             return "unknown.fact"
-        if ("100" in c and ("at most 100" in c or "100 taka or less" in c or "small" in c)) and win == 10:
+        if ("100" in c and ("at most 100" in c or "100 taka or less" in c or "100 or less" in c or "no more than 100" in c or "small" in c)) and win == 10:
             return "f.small_card_10m"
         if win == 5:
             return "f.card_cnt_5m"
@@ -415,15 +452,13 @@ def _match_fact_keyword(clause_low: str) -> str:
             return "f.cashouts_10m"
         return "unknown.fact"
 
-    if ("different" in c or "distinct" in c) and ("account" in c or "sender" in c or "payer" in c) and ("payee" in c or "recipient" in c):
-        if win == 30 and ("including" in c or "also counts" in c or "this one" in c):
+    if ("different" in c or "distinct" in c) and ("account" in c or "sender" in c or "payer" in c) and ("payee" in c or "recipient" in c or "counterparty" in c):
+        if win == 30 and inc:
             return "f.cp_senders_30m"
-        if win == 15 and ("including" in c or "also counts" in c or "this one" in c):
+        if win == 15 and inc:
             return "f.senders_15m"
         if win == 60:
-            if "including" in c or "also counts" in c or "this one" in c:
-                return "f.senders_to_cp_60m"
-            return "f.payers_60m"
+            return "f.senders_to_cp_60m" if inc else "f.payers_60m"
         return "unknown.fact"
 
     if "same device" in c:
@@ -445,10 +480,10 @@ def _match_fact_keyword(clause_low: str) -> str:
             return f"f.failed_logins_{win}m"
         return "unknown.fact"
 
-    if ("sum" in c or "total" in c) and ("transfers or logins" in c or "transfer or login" in c):
+    if ("sum" in c or "total" in c) and ("transfers or logins" in c or "transfers and logins" in c or "transfer or login" in c or "transfer and login" in c):
         return "f.cust_amt_60m" if win == 60 else "unknown.fact"
 
-    if ("sum" in c or "total" in c) and "transfer" in c and ("never paid" in c or "new" in c or "first_seen" in c):
+    if ("sum" in c or "total" in c) and "transfer" in c and ("never paid" in c or "new" in c or "first_seen" in c or "first seen" in c or "missing or null" in c):
         return "f.out_new_sum_90m" if win == 90 else "unknown.fact"
 
     if ("largest" in c or "max" in c) and "transfer" in c and "OUTGOING_4" not in c:
@@ -456,9 +491,9 @@ def _match_fact_keyword(clause_low: str) -> str:
 
     if "OUTGOING_4" in c or "outgoing payment" in c:
         if "sum" in c or "total amount" in c:
-            if win == 30 and ("including" in c or "also counts" in c or "this one" in c):
+            if win == 30 and inc:
                 return "f.out_sum_30m_inc"
-            if win in (15, 30, 60, 90):
+            if win in (15, 30, 60, 90) and not inc:
                 return f"f.out_sum_{win}m"
             return "unknown.fact"
         else:
@@ -561,6 +596,15 @@ def _parse_leaf(clause: str, literals: List[str]) -> Dict[str, Any]:
     if re.match(r"^(?:the\s+)?login\s+failed$", c_low):
         return {"fact": "event.success", "op": "eq", "value": False}
 
+    # Explicit boolean idioms before generic eq
+    if not re.search(r"\b(?:equals|is\s+equal\s+to)\b", c_low):
+        if re.search(r"\bconfirmed\s+(?:as\s+)?(?:a\s+)?fraudster|\bconfirmed\s+fraud\b", c_low) and "false" not in c_low:
+            return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
+        if re.search(r"\b(?:payee|counterparty)\s+(?:is|was)\s+new\b|\bnever\s+paid\s+before\b", c_low) and "false" not in c_low:
+            return {"fact": "counterparty.is_new", "op": "eq", "value": True}
+        if re.search(r"\b(?:from|at|in)\s+(?:the\s+|their\s+)?home\s+(?:city|district|geo|location)\b", c_low) and "__STR_" not in c:
+            return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
+
     if re.search(r"\bis\s+missing\s+or\s+null\b", c_low):
         fact_part = re.sub(r"\bis\s+missing\s+or\s+null\b.*", "", c_low).strip()
         return {"fact": _match_fact_keyword(fact_part), "op": "is_missing", "value": None}
@@ -576,7 +620,10 @@ def _parse_leaf(clause: str, literals: List[str]) -> Dict[str, Any]:
         op = "in" if m_in.group(1).lower() == "one" else "not_in"
         fact_part = c[: m_in.start()].lower()
         vals = _parse_value_list(m_in.group(2), literals)
-        return {"fact": _match_fact_keyword(fact_part), "op": op, "value": vals}
+        fact = _match_fact_keyword(fact_part)
+        if fact == "unknown.fact":
+            fact = _infer_fact_from_value(vals, c_low)
+        return {"fact": fact, "op": op, "value": vals}
 
     unit = r"(?:\s+(?:taka|minutes?|mins?|times?|days?|percent|%))?(?:\s+ago)?"
     op_found = None
@@ -610,13 +657,19 @@ def _parse_leaf(clause: str, literals: List[str]) -> Dict[str, Any]:
     if m_neq:
         fact_part = c[: m_neq.start()].lower()
         val = _restore_literal(m_neq.group(1), literals)
-        return {"fact": _match_fact_keyword(fact_part), "op": "neq", "value": val}
+        fact = _match_fact_keyword(fact_part)
+        if fact == "unknown.fact":
+            fact = _infer_fact_from_value(val, c_low)
+        return {"fact": fact, "op": "neq", "value": val}
 
     m_eq = re.search(r"\b(?:is\s+equal\s+to|equals|is|was)\s+(.+)$", c, re.IGNORECASE)
     if m_eq:
         fact_part = c[: m_eq.start()].lower()
         val = _restore_literal(m_eq.group(1), literals)
-        return {"fact": _match_fact_keyword(fact_part), "op": "eq", "value": val}
+        fact = _match_fact_keyword(fact_part)
+        if fact == "unknown.fact":
+            fact = _infer_fact_from_value(val, c_low)
+        return {"fact": fact, "op": "eq", "value": val}
 
     fact = _match_fact_keyword(c_low)
     return {"fact": fact, "op": "eq", "value": True}
@@ -640,7 +693,11 @@ def _parse_condition(text: str, literals: List[str]) -> Dict[str, Any]:
 
     m_not = re.match(r"^it\s+is\s+not\s+the\s+case\s+that\s+(.+)$", s, re.IGNORECASE | re.DOTALL)
     if m_not:
-        return {"not": _parse_condition(m_not.group(1), literals)}
+        inner = m_not.group(1).strip()
+        inner_low = inner.lower()
+        # Only wrap whole remaining text if it starts with a group keyword
+        if re.match(r"^(?:both\b|either\b|all\s+of\b|any\s+(?:one\s+)?of\b|(?:two|three|four|five|six|\d+)\s+things)", inner_low):
+            return {"not": _parse_condition(inner, literals)}
 
     m_group = re.match(
         r"^(?:(all\s+of\s+(?:these|the\s+following)|(?:two|three|four|five|six|\d+)\s+things(?:\s+come\s+together|\s+are\s+true|\s+hold)?)|"
@@ -667,6 +724,9 @@ def _parse_condition(text: str, literals: List[str]) -> Dict[str, Any]:
     if len(or_parts) > 1:
         children = [_parse_condition(_unmask_parens(p, groups), literals) for p in or_parts]
         return {"any": children}
+
+    if m_not:
+        return {"not": _parse_condition(m_not.group(1), literals)}
 
     if low.startswith("both "):
         return _parse_condition(s[5:], literals)
