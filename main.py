@@ -7,7 +7,7 @@ app = FastAPI(title="Night Watch Fraud Rule Engine")
 manager = SessionManager()
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return JSONResponse(status_code=200, content={"status": "ok"})
 
